@@ -1,0 +1,15 @@
+services:
+  relay:
+    build: .
+    restart: unless-stopped
+    stop_grace_period: 45s
+    ports:
+      - "127.0.0.1:8088:8080"
+    env_file: .env
+    volumes:
+      - data:/data
+      # Mount existing repository and password files as appropriate.
+      # - /path/to/repository:/repo
+      # - /path/to/secrets:/secrets:ro
+volumes:
+  data:
