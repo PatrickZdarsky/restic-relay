@@ -1,34 +1,252 @@
 # Restic Relay
 
-A small single-job Restic runner and web dashboard. Python standard library, SQLite, Restic and OpenSSH run in one container. The scheduler retries failed commands and records output, exit code, duration and per-snapshot pack progress. A persistent volume holds history and the generated SSH identity.
+**A lightweight web dashboard for scheduled Restic commands.**
 
-## Setup
+Restic Relay runs a single configurable Restic command on a schedule, tracks its output and progress, and keeps a history of every execution. It is designed primarily for copying snapshots between existing Restic repositories, making it easier to maintain an offsite replica as part of a 3-2-1 backup strategy.
 
-1. Copy `.env.example` to `.env` and set `DASHBOARD_PASSWORD` (login user `admin`).
-2. Start with `docker compose up -d --build`. Open `http://localhost:8088` on the host or through an SSH tunnel. The default mapping is loopback-only. For remote use, put it behind an authenticated HTTPS reverse proxy or appropriate trusted network gateway.
-3. Expand **SSH setup and notifications** in the dashboard and authorize the displayed public key for the dedicated offsite `backrest` account. Add it to the account’s authorized keys file, applying the intended server-side access restrictions. The private key remains in the persistent container volume.
-4. Obtain the remote SSH host public key from a trusted source, e.g. its console (`cat /etc/ssh/ssh_host_ed25519_key.pub`). Prefix it with `backup.example.net ` and set `SSH_KNOWN_HOSTS` to that full line in `.env`. For a nonstandard port use `[host]:port`. No manual SSH config or host private-key mount is required.
-5. Uncomment and adapt the repository and password mounts in `compose.yaml`. The source repository needs normal Restic locking access; passwords must be readable by UID 3000. Existing remote repository URIs can also be used. Configure `RESTIC_ARGS` as a JSON array, using the example with the actual container-visible source path or URI. The executable is always `restic`; shell expansion is deliberately disabled.
-6. Recreate with `docker compose up -d`. Click **Run now** to test; check the resulting log and destination snapshot list. Then set `INTERVAL_SECONDS=21600` for six-hour replication and recreate again.
-7. Optional: set `HEALTHCHECKS_URL` to a check ping URL. The runner sends start, success, and failure signals. Configure the external check with an expected period that accounts for run time and retries, plus a suitable grace time. Place that monitor outside the NAS to detect outages.
+The scheduler, dashboard, Restic, OpenSSH and SQLite run together in one Docker container. No external database, task runner or SSH agent is required.
 
-Scheduling uses the end of the last execution as its anchor. A missed interval runs once the container restarts; interrupted runs are recorded and retried on startup if scheduling is enabled. Manual runs reset the interval. `INTERVAL_SECONDS=0` disables automatic runs. The first configured scheduled job starts immediately. Cancellation sends SIGTERM to the Restic process group and escalates after 15 seconds. Only one job runs at a time.
+## Features
 
-Keep the `data` named volume when updating. Back it up securely because it contains the SSH private key. The last 100 executions are retained by default; logs are displayed up to the last 250 KB each. Restic copy progress is per transfer batch or snapshot, and may reset as copying advances. Other Restic commands still display their live logs. Retention and repository verification can continue to be managed in Backrest independently.
+- **Live dashboard** — current job status, last successful execution, next scheduled run and streaming command output.
+- **Copy progress** — display pack transfer progress reported by Restic during repository replication.
+- **Scheduling** — configurable intervals, automatic retries and catch-up after downtime.
+- **Execution history** — persistent logs, timestamps, durations, attempt counts and exit codes.
+- **Manual controls** — start or cancel the configured command from the dashboard.
+- **SSH identity management** — an automatically generated, persistent Ed25519 key and a public key visible in the dashboard.
+- **Notifications** — optional Healthchecks integration for failed and missed executions.
+- **Docker deployment** — a single container with published AMD64 and ARM64 images.
 
-## Container images
+Restic Relay uses Restic's native `copy` command for replication. Existing repositories managed by Restic directly, Backrest or another frontend can serve as the source or destination.
 
-GitHub Actions publishes a multi-platform image (Linux AMD64 and ARM64) to `ghcr.io/<owner>/<repository>` on every push to `main` and every `v*` tag. Pull requests build the image without publishing it. The workflow uses the repository's built-in `GITHUB_TOKEN` with package write permission.
+## Quick start
 
-- `latest`: most recent build from the default branch.
-- `sha-<full commit SHA>`: exact source revision.
-- `1.2.3` and `1.2`: version tags generated from a Git tag such as `v1.2.3`.
+### Prerequisites
 
-For the first publish, push the source to a GitHub repository with `main` as its default branch. After the workflow succeeds, open the repository's Packages page. To allow anonymous pulls, set the GHCR package visibility to public.
+- Docker with Docker Compose.
+- Access to the Restic repositories involved in your command.
+- The repository passwords and, for SFTP, access to the remote SSH account.
 
-To deploy the published image, replace `build: .` in `compose.yaml` with `image: ghcr.io/<owner>/<repository>:latest` (use a version tag for reproducible deployments). Retain the `.env` and volume settings.
+Clone this repository and enter its working directory.
+
+```sh
+cp .env.example .env
+```
+
+Edit `.env` and set `DASHBOARD_PASSWORD` to a strong password. Start with `RESTIC_ARGS=[]` and `INTERVAL_SECONDS=0` while you configure repository access.
+
+```sh
+docker compose up -d --build
+```
+
+Open [http://localhost:8088](http://localhost:8088) and sign in as `admin` using your configured password.
+
+The default Compose file binds the dashboard to the host's loopback interface. For remote access, use an SSH tunnel or an HTTPS reverse proxy.
+
+### Using a prebuilt image
+
+The project's GitHub Actions workflow publishes images to GitHub Container Registry. Once an image is available, replace `build: .` in `compose.yaml` with its corresponding image reference.
+
+```yaml
+image: ghcr.io/<owner>/<repository>:latest
+```
+
+Then start the container with the published image.
 
 ```sh
 docker compose pull
 docker compose up -d
 ```
+
+Use a release tag in place of `latest` to pin the deployed version. The rest of the Compose and environment configuration remains identical.
+
+## Configure a repository copy
+
+A typical deployment has a primary repository on a local disk or NAS and a secondary repository reachable over SFTP.
+
+```mermaid
+flowchart LR
+    A[(Primary Restic repository)] -->|restic copy| B[(Offsite Restic repository)]
+    C[Restic Relay] -->|Runs and monitors| A
+    C --> D[Web dashboard]
+    C --> E[Healthchecks]
+```
+
+### 1. Make repository credentials available
+
+Mount the source repository and password files into the container by adapting the volume configuration in `compose.yaml`.
+
+```yaml
+volumes:
+  - data:/data
+  - /srv/restic-repository:/repo
+  - /srv/restic-secrets:/secrets:ro
+```
+
+The `/data` volume persists the job history, logs and SSH identity. The source repository needs the access required for normal Restic repository locking. The container runs as UID `3000`, so that user must have the necessary filesystem permissions and must be able to read the password files.
+
+If the source repository is itself remote, use its Restic URI and provide the appropriate credentials instead of mounting a local repository.
+
+### 2. Configure SSH access
+
+On its first startup, Restic Relay creates an Ed25519 key pair in its persistent volume. Open **SSH setup and notifications** in the dashboard and copy the displayed public key.
+
+Add the public key to the remote backup account's authorized keys. A dedicated SFTP-only account scoped to the destination repository is ideal for offsite replication.
+
+Restic Relay requires host key verification. Obtain the remote server's SSH host public key from a trusted source, such as its console, where you can run the following command.
+
+```sh
+cat /etc/ssh/ssh_host_ed25519_key.pub
+```
+
+Add the server hostname followed by the public key to `SSH_KNOWN_HOSTS` in `.env`.
+
+```dotenv
+SSH_KNOWN_HOSTS='backup.example.net ssh-ed25519 AAAA...'
+```
+
+Replace `AAAA...` with the actual public key. If the SSH server uses a nonstandard port, the known-hosts entry uses the format `[backup.example.net]:2222`. Multiple known-hosts entries can be supplied in a quoted multiline environment value.
+
+The application generates its OpenSSH client configuration at startup. The generated private key stays in the `/data` volume between deployments, so no host SSH configuration or private key mount is needed.
+
+### 3. Set the Restic command
+
+Configure `RESTIC_ARGS` in `.env` as a JSON array containing the arguments to pass to Restic.
+
+```dotenv
+RESTIC_ARGS=["-r","sftp:backrest@backup.example.net:/restic","--password-file","/secrets/offsite-password","--retry-lock","30m","--verbose","copy","--from-repo","/repo","--from-password-file","/secrets/local-password"]
+```
+
+This executes the equivalent of the following command.
+
+```sh
+restic -r sftp:backrest@backup.example.net:/restic \
+  --password-file /secrets/offsite-password \
+  --retry-lock 30m \
+  --verbose copy \
+  --from-repo /repo \
+  --from-password-file /secrets/local-password
+```
+
+Both repositories must already be initialized. The command can include any valid Restic arguments, including backend options, snapshot filters and password file paths. Each array element is passed verbatim as an argument to the Restic executable. Shell expansion and pipelines are not supported.
+
+### 4. Test and enable scheduling
+
+Recreate the container to apply the updated configuration.
+
+```sh
+docker compose up -d
+```
+
+Click **Run now** in the dashboard to test the copy. Review the execution log and confirm that the expected snapshots appear in the destination repository.
+
+Once the first copy succeeds, set the desired interval in `.env`. For example, an interval of six hours is configured as follows.
+
+```dotenv
+INTERVAL_SECONDS=21600
+```
+
+Recreate the container again to enable scheduling. An interval is measured from the completion of the previous execution, including retry attempts. Manual runs reset that interval.
+
+## Configuration reference
+
+All settings are provided through environment variables, typically using the `.env` file included with the Compose deployment.
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `DASHBOARD_PASSWORD` | Required | Password for the `admin` dashboard account. |
+| `RESTIC_ARGS` | `[]` | JSON array of arguments for the single Restic command. |
+| `INTERVAL_SECONDS` | `21600` | Time between completed execution and the next scheduled run. Set `0` for manual execution only. |
+| `RETRIES` | `2` | Additional attempts after a failed execution. |
+| `RETRY_DELAY_SECONDS` | `300` | Delay between retry attempts, in seconds. |
+| `KEEP_RUNS` | `100` | Number of recent executions and associated logs to retain. |
+| `RESTIC_PROGRESS_FPS` | `0.1` | Frequency of Restic progress updates, in updates per second. |
+| `SSH_KNOWN_HOSTS` | Empty | Verified SSH host key entries in OpenSSH known-hosts format. |
+| `HEALTHCHECKS_URL` | Empty | Healthchecks ping URL for external job monitoring. |
+| `DATA_DIR` | `/data` | Persistent directory for history, logs and the SSH identity. |
+
+The example `.env` intentionally sets the interval to `0` so you can configure and test a command before enabling scheduled execution. Restart the container after changing environment variables.
+
+## Notifications and monitoring
+
+Restic Relay integrates with [Healthchecks](https://healthchecks.io/) to report job starts, successful completions and final failures. Create a check and configure its ping URL.
+
+```dotenv
+HEALTHCHECKS_URL=https://hc-ping.com/<check-uuid>
+```
+
+Select a check period and grace time that account for the configured interval, the expected duration of a copy and any retries. Hosting the monitoring service independently of the backup host allows it to detect missed executions, including host and network outages.
+
+Keep this URL private because it acts as a credential for reporting the check's status.
+
+## Execution behavior
+
+- Only one execution of the configured command can run at a time.
+- When scheduling is enabled, the first run starts automatically if there is no history.
+- Missed schedules are processed after the container restarts. Jobs interrupted by an unexpected shutdown are recorded and retried on startup.
+- A failed command is retried up to the configured retry count. Healthchecks receives the final result after the attempts complete.
+- Cancellation sends `SIGTERM` to the Restic process group and escalates after 15 seconds if it has not exited.
+- The live progress indicator reflects the current Restic copy batch or snapshot, so the percentage can reset as copying advances. Other commands still display their live logs.
+- Each run's log is retained on disk, while the dashboard displays up to the latest 250 KB of its output.
+
+Restic Relay can execute any Restic command supplied through `RESTIC_ARGS`, but monitors and schedules just one command per container. Separate repository retention and integrity-check schedules can continue to be handled by existing tools such as Backrest.
+
+## Updating
+
+For an image-based deployment, pull the new image and recreate the container.
+
+```sh
+docker compose pull
+docker compose up -d
+```
+
+For a source-based deployment, pull the latest source and rebuild.
+
+```sh
+git pull
+docker compose up -d --build
+```
+
+Preserve the named `data` volume to retain history and the SSH key. Back up this volume securely, as it includes the private SSH identity. Keep `.env`, password files and repository credentials outside version control.
+
+## Troubleshooting
+
+| Symptom | Check |
+| --- | --- |
+| Dashboard reports **Not configured** | Set a non-empty `RESTIC_ARGS` array and recreate the container. |
+| SSH authentication fails | Confirm the dashboard's public key is authorized for the correct remote user. |
+| SSH host verification fails | Check the pinned host public key and hostname in `SSH_KNOWN_HOSTS`. Verify any key changes with the remote server administrator. |
+| Restic reports permission denied | Verify UID `3000` can read the credentials and access the mounted repositories. |
+| Repository is locked | Inspect the log for competing maintenance jobs or backups. Configure Restic's `--retry-lock` option to wait for transient locks. |
+| Healthchecks reports an overdue job | Check the scheduler interval, command duration, retry settings and connectivity to the monitoring service. |
+
+Container logs can also be inspected directly.
+
+```sh
+docker compose logs -f relay
+```
+
+## Development and container publishing
+
+The application uses the Python standard library, a small HTML/CSS/JavaScript dashboard and SQLite. The container bundles Restic and OpenSSH.
+
+```sh
+docker build -t restic-relay:local .
+```
+
+The GitHub Actions workflow builds Linux AMD64 and ARM64 images and publishes them to `ghcr.io/<owner>/<repository>` on pushes to `main` and version tags. Pull requests build images for validation.
+
+| Image tag | Example | Meaning |
+| --- | --- | --- |
+| `latest` | `latest` | Latest default-branch build. |
+| `sha-<commit>` | `sha-abc123…` | Exact Git commit. |
+| Version | `1.2.3` | Release from Git tag `v1.2.3`. |
+| Minor version | `1.2` | Latest published release within that minor version. |
+
+The workflow authenticates with GitHub's built-in `GITHUB_TOKEN` and package write permission. To distribute images to anonymous clients, set the GHCR package visibility to public after the initial publish.
+
+## Related projects
+
+- [Restic](https://restic.net/) — encrypted and deduplicated backups.
+- [Restic documentation](https://restic.readthedocs.io/) — repository setup, snapshot replication and recovery.
+- [Healthchecks](https://healthchecks.io/) — scheduled job monitoring and notifications.
