@@ -30,6 +30,8 @@ Restic Relay uses Restic's native `copy` command for replication. Existing repos
 Clone this repository and enter its working directory.
 
 ```sh
+git clone https://github.com/PatrickZdarsky/restic-relay.git
+cd restic-relay
 cp .env.example .env
 ```
 
@@ -48,7 +50,7 @@ The default Compose file binds the dashboard to the host's loopback interface. F
 The project's GitHub Actions workflow publishes images to GitHub Container Registry. Once an image is available, replace `build: .` in `compose.yaml` with its corresponding image reference.
 
 ```yaml
-image: ghcr.io/<owner>/<repository>:latest
+image: ghcr.io/patrickzdarsky/restic-relay:latest
 ```
 
 Then start the container with the published image.
@@ -234,7 +236,7 @@ The application uses the Python standard library, a small HTML/CSS/JavaScript da
 docker build -t restic-relay:local .
 ```
 
-The GitHub Actions workflow builds Linux AMD64 and ARM64 images and publishes them to `ghcr.io/<owner>/<repository>` on pushes to `main` and version tags. Pull requests build images for validation.
+The GitHub Actions workflow builds Linux AMD64 and ARM64 images and publishes them to `ghcr.io/patrickzdarsky/restic-relay` on pushes to `main` and version tags. Pull requests build images for validation.
 
 | Image tag | Example | Meaning |
 | --- | --- | --- |
